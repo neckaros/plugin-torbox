@@ -320,15 +320,15 @@ pub fn process(Json(request): Json<RsRequestPluginRequest>) -> FnResult<Json<RsR
             ));
         }
     } else if request.request.url.starts_with("torbox://") {
+        // A link to a file of a torrent or usenet download in the user's account (stored
+        // by older virtual medias, or handed back by get_progress)
         let token = &request
             .credential
             .and_then(|c| c.password)
             .ok_or_else(|| WithReturnCode::new(extism_pdk::Error::msg("No token provided"), 401))?;
+        let link = resolve_torbox_link(&request.request.url, token)?;
         let mut new_request = request.request.clone();
-        new_request.url = new_request
-            .url
-            .replacen("torbox://", "https://", 1)
-            .replace("_TOKEN_", token);
+        new_request.url = link;
         new_request.status = RsRequestStatus::FinalPublic; // Direct download link
         new_request.permanent = false;
         return Ok(Json(new_request));
@@ -342,136 +342,12 @@ pub fn process(Json(request): Json<RsRequestPluginRequest>) -> FnResult<Json<RsR
 
 #[plugin_fn]
 pub fn request_permanent(Json(request): Json<RsRequestPluginRequest>) -> FnResult<Json<RsRequest>> {
-    if request.request.url.starts_with("magnet") {
-        let token = &request
-            .credential
-            .and_then(|c| c.password)
-            .ok_or_else(|| WithReturnCode::new(extism_pdk::Error::msg("No token provided"), 401))?;
-
-        let torrent_info = check_instant_internal(&request.request, token)?.ok_or_else(|| {
-            WithReturnCode::new(
-                extism_pdk::Error::msg("Not available for instant download"),
-                404,
-            )
-        })?;
-
-        log!(LogLevel::Debug, "Torrent Info {:?}\n\n", torrent_info);
-        if torrent_info.files.as_ref().map(|f| f.len()).unwrap_or(0) > 1
-            && request.request.selected_file.is_none()
-        {
-            let mut result = request.request.clone();
-            result.status = RsRequestStatus::NeedFileSelection;
-            result.permanent = false;
-            result.files = Some(
-                torrent_info
-                    .files
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|l| {
-                        let mut file = RsRequestFiles {
-                            name: l.short_name,
-                            size: l.size.max(0) as u64,
-                            mime: Some(l.mimetype),
-                            ..Default::default()
-                        };
-                        file.parse_filename();
-                        file
-                    })
-                    .collect(),
-            );
-            return Ok(Json(result));
-        }
-
-        // Check if already downloaded and cached
-        let raw_hash = extract_btih_hash(&request.request.url).ok_or_else(|| {
-            WithReturnCode(
-                extism_pdk::Error::msg("Invalid magnet link: no BTIH hash found"),
-                400,
-            )
-        })?;
-        let canonical_hash = get_canonical_hash(&raw_hash)?;
-
-        // Try local cache first (avoids search_my_torrents + createtorrent API calls)
-        let mut removed_broken = false;
-        if let Some((cached_id, file)) =
-            try_cached_torrent(token, &canonical_hash, &request.request.selected_file)
-        {
-            if torrent_is_broken(token, cached_id, file.id) {
-                remove_broken_torrent(token, cached_id, Some(&canonical_hash));
-                removed_broken = true;
-            } else {
-                log!(
-                    LogLevel::Info,
-                    "Using cached torrent_id={} for hash {}",
-                    cached_id,
-                    canonical_hash
-                );
-                let mut new_request = request.request.clone();
-                new_request.url = permanent_torrent_url(cached_id, file.id);
-                new_request.status = RsRequestStatus::FinalPublic;
-                new_request.permanent = true;
-                new_request.mime = Some(file.mimetype.clone());
-                new_request.filename = Some(file.name.clone());
-                return Ok(Json(new_request));
-            }
-        }
-
-        log!(
-            LogLevel::Info,
-            "looking for existing hash {:?}\n",
-            canonical_hash
-        );
-        // After deleting a broken torrent, the user's list (possibly cached by TorBox)
-        // can still show it: add the magnet again instead
-        let existing = if removed_broken {
-            None
-        } else {
-            match search_my_torrents(token, &canonical_hash, 500, None)? {
-                Some(value) => Some(value),
-                None => search_my_torrents(token, &canonical_hash, 500, Some(true))?,
-            }
-        };
-
-        log!(LogLevel::Debug, "In {:?}\n\n", existing);
-
-        if let Some(t) = existing {
-            let torrent_id = t.id as i32;
-            let my_torrent_files = t.files.unwrap_or_default();
-            if let Some(file) =
-                find_matching_file(&my_torrent_files, &request.request.selected_file)
-            {
-                if torrent_is_broken(token, torrent_id, file.id) {
-                    remove_broken_torrent(token, torrent_id, Some(&canonical_hash));
-                } else {
-                    set_cached_torrent_id(&canonical_hash, torrent_id);
-                    log!(LogLevel::Info, "File already in list: {}", file.name);
-                    let mut new_request = request.request.clone();
-                    new_request.url = permanent_torrent_url(torrent_id, file.id);
-                    new_request.status = RsRequestStatus::FinalPublic;
-                    new_request.permanent = true;
-                    new_request.mime = Some(file.mimetype.clone());
-                    new_request.filename = Some(file.name.clone());
-                    return Ok(Json(new_request));
-                }
-            } else {
-                set_cached_torrent_id(&canonical_hash, torrent_id);
-                log!(LogLevel::Warn, "Torrent found in list (id={}) but could not match selected_file {:?} among {} files", t.id, request.request.selected_file, my_torrent_files.len());
-            }
-        }
-
-        log!(
-            LogLevel::Info,
-            "Getting file download link by adding it to your torrents {:?}\n",
-            canonical_hash
-        );
-        let (url, file) = get_file_download_url(&request.request, &torrent_info, token, true)?;
-        let mut final_request = request.request.clone();
-        final_request.url = url;
-        final_request.status = RsRequestStatus::FinalPublic;
-        final_request.permanent = true;
-        final_request.mime = Some(file.mimetype.clone());
-        final_request.filename = Some(file.name.clone());
-        Ok(Json(final_request))
+    if request.request.url.starts_with("magnet:") {
+        // A magnet is already permanent: virtual libraries store it, and process reads it
+        // through the user's account each time
+        let mut magnet = request.request;
+        magnet.permanent = true;
+        Ok(Json(magnet))
     } else if is_nzb_request(&request.request) {
         let token = &request
             .credential
@@ -525,7 +401,7 @@ pub fn request_permanent(Json(request): Json<RsRequestPluginRequest>) -> FnResul
             );
             let mut new_request = request.request.clone();
             new_request.url = format!("torbox://api.torbox.app/v1/api/usenet/requestdl?token=_TOKEN_&redirect=true&usenet_id={}&file_id={}", cached_id, file.id);
-            new_request.status = RsRequestStatus::FinalPublic;
+            new_request.status = RsRequestStatus::Unprocessed;
             new_request.permanent = true;
             new_request.mime = Some(file.mimetype.clone());
             new_request.filename = Some(file.name.clone());
@@ -544,7 +420,7 @@ pub fn request_permanent(Json(request): Json<RsRequestPluginRequest>) -> FnResul
                 let file = &my_usenet_files[0];
                 let mut new_request = request.request.clone();
                 new_request.url = format!("torbox://api.torbox.app/v1/api/usenet/requestdl?token=_TOKEN_&redirect=true&usenet_id={}&file_id={}", u.id, file.id);
-                new_request.status = RsRequestStatus::FinalPublic;
+                new_request.status = RsRequestStatus::Unprocessed;
                 new_request.permanent = true;
                 new_request.mime = Some(file.mimetype.clone());
                 new_request.filename = Some(file.name.clone());
@@ -555,7 +431,7 @@ pub fn request_permanent(Json(request): Json<RsRequestPluginRequest>) -> FnResul
             }) {
                 let mut new_request = request.request.clone();
                 new_request.url = format!("torbox://api.torbox.app/v1/api/usenet/requestdl?token=_TOKEN_&redirect=true&usenet_id={}&file_id={}", u.id, file.id);
-                new_request.status = RsRequestStatus::FinalPublic;
+                new_request.status = RsRequestStatus::Unprocessed;
                 new_request.permanent = true;
                 new_request.mime = Some(file.mimetype.clone());
                 new_request.filename = Some(file.name.clone());
@@ -567,7 +443,7 @@ pub fn request_permanent(Json(request): Json<RsRequestPluginRequest>) -> FnResul
         let (url, file) = get_usenet_file_download_url(&request.request, token, true)?;
         let mut final_request = request.request.clone();
         final_request.url = url;
-        final_request.status = RsRequestStatus::FinalPublic;
+        final_request.status = RsRequestStatus::Unprocessed;
         final_request.permanent = true;
         final_request.mime = Some(file.mimetype.clone());
         final_request.filename = Some(file.name.clone());
@@ -585,7 +461,7 @@ pub fn request_permanent(Json(request): Json<RsRequestPluginRequest>) -> FnResul
             .url
             .replacen("https://", "torbox://", 1)
             .replace(token, "_TOKEN_");
-        new_request.status = RsRequestStatus::FinalPublic; // Direct download link
+        new_request.status = RsRequestStatus::Unprocessed; // A torbox:// link: process reads it
         new_request.permanent = true;
         return Ok(Json(new_request));
     } else {
@@ -606,10 +482,51 @@ pub fn request_add(
         .ok_or_else(|| WithReturnCode::new(extism_pdk::Error::msg("No token provided"), 401))?;
 
     if request.request.url.starts_with("magnet:") {
-        let torrent_id = create_torrent_for_download(&request.request.url, &token)?;
+        let raw_hash = extract_btih_hash(&request.request.url).ok_or_else(|| {
+            WithReturnCode(
+                extism_pdk::Error::msg("Invalid magnet link: no BTIH hash found"),
+                400,
+            )
+        })?;
+        let canonical_hash = get_canonical_hash(&raw_hash)?;
 
-        // Get initial status
-        let torrent = get_my_torrent(&token, torrent_id)?;
+        // Already in the account (still downloading, or done): its progress, not a second copy.
+        // One that failed is deleted and added again.
+        let existing = match account_torrent(&token, &canonical_hash)? {
+            Some(torrent)
+                if map_download_state_to_status(
+                    torrent.download_state.as_deref(),
+                    torrent.cached,
+                ) == RsProcessingStatus::Error =>
+            {
+                log!(
+                    LogLevel::Warn,
+                    "Torrent {} in the account failed ({:?}): adding it again",
+                    torrent.id,
+                    torrent.download_state
+                );
+                remove_broken_torrent(&token, torrent.id as i32, Some(&canonical_hash));
+                None
+            }
+            other => other,
+        };
+
+        let torrent = match existing {
+            Some(torrent) => {
+                log!(
+                    LogLevel::Info,
+                    "Torrent {} already in the account: reporting its progress",
+                    torrent.id
+                );
+                torrent
+            }
+            None => {
+                let torrent_id = create_torrent_for_download(&request.request.url, &token)?;
+                // Get initial status
+                get_my_torrent(&token, torrent_id)?
+            }
+        };
+        let torrent_id = torrent.id;
         let status =
             map_download_state_to_status(torrent.download_state.as_deref(), torrent.cached);
 
@@ -1020,55 +937,196 @@ fn get_search_query_and_params(
     }
 }
 
-fn handle_magnet_request(request: &RsRequest, password: &str) -> FnResult<Json<RsRequest>> {
-    match check_instant_internal(request, password)? {
+/// A magnet, in order: the torrent already in the user's account (a link once it's
+/// downloaded, else `RequireAdd`: `request_add` then reports its progress); TorBox has it
+/// cached (added to the account, a link); otherwise `RequireAdd`. A torrent with several
+/// files and none selected is `NeedFileSelection`.
+fn handle_magnet_request(request: &RsRequest, token: &str) -> FnResult<Json<RsRequest>> {
+    let raw_hash = extract_btih_hash(&request.url).ok_or_else(|| {
+        WithReturnCode(
+            extism_pdk::Error::msg("Invalid magnet link: no BTIH hash found"),
+            400,
+        )
+    })?;
+    let canonical_hash = get_canonical_hash(&raw_hash)?;
+    // Whatever comes next, the link stays the magnet: it can be stored
+    let mut magnet = request.clone();
+    magnet.permanent = true;
+
+    if let Some(torrent) = account_torrent(token, &canonical_hash)? {
+        let status =
+            map_download_state_to_status(torrent.download_state.as_deref(), torrent.cached);
+        if status != RsProcessingStatus::Finished {
+            log!(
+                LogLevel::Info,
+                "Torrent {} in the account is not downloaded yet ({:?})",
+                torrent.id,
+                torrent.download_state
+            );
+            magnet.status = RsRequestStatus::RequireAdd;
+            return Ok(Json(magnet));
+        }
+        let files = torrent.files.clone().unwrap_or_default();
+        if files.len() > 1 && request.selected_file.is_none() {
+            return Ok(Json(need_file_selection(
+                magnet,
+                files
+                    .into_iter()
+                    .map(|f| (f.short_name, f.size, f.mimetype))
+                    .collect(),
+            )));
+        }
+        let torrent_id = torrent.id as i32;
+        match find_matching_file(&files, &request.selected_file) {
+            Some(file) => match request_torrent_link(token, torrent_id, file.id) {
+                Ok(link) => {
+                    log!(LogLevel::Info, "File already in the account: {}", file.name);
+                    let mut final_request = magnet;
+                    final_request.url = link;
+                    final_request.status = RsRequestStatus::FinalPublic;
+                    final_request.permanent = false;
+                    final_request.mime = Some(file.mimetype.clone());
+                    final_request.filename = Some(file.name.clone());
+                    return Ok(Json(final_request));
+                }
+                // Deleted: TorBox's cache adds it again below
+                Err(DownloadLinkError::Broken(_)) => {
+                    remove_broken_torrent(token, torrent_id, Some(&canonical_hash))
+                }
+                Err(DownloadLinkError::Other(error)) => return Err(error),
+            },
+            None => log!(
+                LogLevel::Warn,
+                "Torrent found in the account (id={}) but no file matches {:?} among {} files",
+                torrent_id,
+                request.selected_file,
+                files.len()
+            ),
+        }
+    }
+
+    match check_instant_internal(request, token)? {
         Some(torrent_info) => {
             if torrent_info.files.as_ref().map(|f| f.len()).unwrap_or(0) > 1
                 && request.selected_file.is_none()
             {
-                let mut result = request.clone();
-                result.status = RsRequestStatus::NeedFileSelection;
-                result.files = Some(
+                return Ok(Json(need_file_selection(
+                    magnet,
                     torrent_info
                         .files
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|l| {
-                            let mut file = RsRequestFiles {
-                                name: l.short_name,
-                                size: l.size.max(0) as u64,
-                                mime: Some(l.mimetype),
-                                ..Default::default()
-                            };
-                            file.parse_filename();
-                            file
-                        })
+                        .map(|f| (f.short_name, f.size, f.mimetype))
                         .collect(),
-                );
-                result.parse_subfilenames();
-                Ok(Json(result))
-            } else {
-                // instant available, get file download URL
-                let (url, file) = get_file_download_url(request, &torrent_info, password, true)?;
-                let download_url = url
-                    .replace("torbox://", "https://")
-                    .replace("_TOKEN_", password);
-                let mut new_request = request.clone();
-                new_request.status = RsRequestStatus::FinalPublic;
-                new_request.url = download_url;
-                new_request.mime = Some(file.mimetype.clone());
-                new_request.filename = Some(file.name.clone());
-                new_request.permanent = false;
-                Ok(Json(new_request))
+                )));
             }
+            // Cached on TorBox: add it to the account and get the file's direct link
+            let (url, file) = get_file_download_url(request, &torrent_info, token, false)?;
+            let mut final_request = magnet;
+            final_request.status = RsRequestStatus::FinalPublic;
+            final_request.url = url;
+            final_request.mime = Some(file.mimetype.clone());
+            final_request.filename = Some(file.name.clone());
+            final_request.permanent = false;
+            Ok(Json(final_request))
         }
         None => {
-            // Not available for instant - mark as requiring add to torrent list
-            let mut result = request.clone();
-            result.status = RsRequestStatus::RequireAdd;
-            Ok(Json(result))
+            // TorBox must download it first: the user chooses (request_add)
+            magnet.status = RsRequestStatus::RequireAdd;
+            Ok(Json(magnet))
         }
     }
+}
+
+/// The request asking for one of `files` (name, size, mime) to be picked.
+fn need_file_selection(mut request: RsRequest, files: Vec<(String, i64, String)>) -> RsRequest {
+    request.status = RsRequestStatus::NeedFileSelection;
+    request.files = Some(
+        files
+            .into_iter()
+            .map(|(name, size, mime)| {
+                let mut file = RsRequestFiles {
+                    name,
+                    size: size.max(0) as u64,
+                    mime: Some(mime),
+                    ..Default::default()
+                };
+                file.parse_filename();
+                file
+            })
+            .collect(),
+    );
+    request.parse_subfilenames();
+    request
+}
+
+/// The torrent with this hash in the user's account: the plugin's cache first, then a
+/// search of the account's list (cached by TorBox, then fresh).
+fn account_torrent(token: &str, canonical_hash: &str) -> FnResult<Option<MyTorrent>> {
+    if let Some(cached_id) = get_cached_torrent_id(canonical_hash) {
+        match get_my_torrent(token, cached_id) {
+            Ok(torrent) => return Ok(Some(torrent)),
+            Err(e) => {
+                log!(
+                    LogLevel::Warn,
+                    "Cache stale for {}: {:?}, clearing",
+                    canonical_hash,
+                    e
+                );
+                clear_cached_torrent_id(canonical_hash);
+            }
+        }
+    }
+    let found = match search_my_torrents(token, canonical_hash, 500, None)? {
+        Some(torrent) => Some(torrent),
+        None => search_my_torrents(token, canonical_hash, 500, Some(true))?,
+    };
+    if let Some(torrent) = &found {
+        set_cached_torrent_id(canonical_hash, torrent.id as i32);
+    }
+    Ok(found)
+}
+
+/// The direct download link of a `torbox://` link (a file of a torrent or usenet
+/// download in the user's account), so the token never reaches a user.
+fn resolve_torbox_link(url: &str, token: &str) -> FnResult<String> {
+    let api_url = url
+        .replacen("torbox://", "https://", 1)
+        .replace("_TOKEN_", token)
+        .replace("redirect=true", "redirect=false");
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    headers.insert("Authorization".to_string(), format!("Bearer {}", token));
+    let req = HttpRequest {
+        url: api_url,
+        headers,
+        method: Some("GET".into()),
+    };
+    let res = http::request::<()>(&req, None)?;
+    if let Ok(response) = res.json::<TorboxStatusResponse>() {
+        if response.error.as_deref() == Some(TORBOX_BROKEN_TORRENT_ERROR) {
+            return Err(DownloadLinkError::Broken(response.detail.unwrap_or_default()).into());
+        }
+    }
+    if res.status_code() != 200 {
+        return Err(WithReturnCode(
+            extism_pdk::Error::msg(format!(
+                "Request dl HTTP {}: {}",
+                res.status_code(),
+                String::from_utf8_lossy(&res.body())
+            )),
+            res.status_code() as i32,
+        ));
+    }
+    let response: DownloadLinkResponse = res.json().map_err(|e| {
+        WithReturnCode(
+            extism_pdk::Error::msg(format!("JSON parse error during request dl: {}", e)),
+            500,
+        )
+    })?;
+    if let Some(error) = response.error {
+        return Err(WithReturnCode(extism_pdk::Error::msg(error), 500));
+    }
+    Ok(response.data)
 }
 
 fn handle_usenet_request(request: &RsRequest, password: &str) -> FnResult<Json<RsRequest>> {
@@ -1099,13 +1157,10 @@ fn handle_usenet_request(request: &RsRequest, password: &str) -> FnResult<Json<R
                 result.parse_subfilenames();
                 Ok(Json(result))
             } else {
-                let (url, file) = get_usenet_file_download_url(request, password, true)?;
-                let download_url = url
-                    .replace("torbox://", "https://")
-                    .replace("_TOKEN_", password);
+                let (url, file) = get_usenet_file_download_url(request, password, false)?;
                 let mut new_request = request.clone();
                 new_request.status = RsRequestStatus::FinalPublic;
-                new_request.url = download_url;
+                new_request.url = url;
                 new_request.mime = Some(file.mimetype.clone());
                 new_request.filename = Some(file.name.clone());
                 new_request.permanent = false;
@@ -1764,24 +1819,6 @@ fn request_torrent_link(
     }
 
     Ok(dl_response.data)
-}
-
-/// True when TorBox lists the torrent but can't serve this file. Other failures
-/// (network, rate limits) don't say the torrent is broken, so they return false.
-fn torrent_is_broken(token: &str, torrent_id: i32, file_id: i64) -> bool {
-    match request_torrent_link(token, torrent_id, file_id) {
-        Err(DownloadLinkError::Broken(detail)) => {
-            log!(
-                LogLevel::Warn,
-                "TorBox can't serve torrent_id={} ({}: {})",
-                torrent_id,
-                TORBOX_BROKEN_TORRENT_ERROR,
-                detail
-            );
-            true
-        }
-        _ => false,
-    }
 }
 
 /// Deletes a torrent TorBox can't serve and forgets its id, so that it gets added again.
@@ -2494,9 +2531,10 @@ fn construct_final_request(
         torrent.id, file.id
     );
 
+    // A torbox:// link: only process can read it
     Ok(RsRequest {
         url,
-        status: RsRequestStatus::FinalPublic,
+        status: RsRequestStatus::Unprocessed,
         permanent: true,
         mime: Some(file.mimetype.clone()),
         filename: Some(file.name.clone()),
@@ -2547,9 +2585,10 @@ fn construct_final_usenet_request(
         usenet.id, file.id
     );
 
+    // A torbox:// link: only process can read it
     Ok(RsRequest {
         url,
-        status: RsRequestStatus::FinalPublic,
+        status: RsRequestStatus::Unprocessed,
         permanent: true,
         mime: Some(file.mimetype.clone()),
         filename: Some(file.name.clone()),

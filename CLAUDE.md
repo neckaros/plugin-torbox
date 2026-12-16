@@ -41,8 +41,9 @@ Single-file library (`src/lib.rs`) with four exported plugin functions:
 
 - **`infos()`** - Returns plugin metadata (name, capabilities, version)
 - **`check_instant()`** - Checks if a torrent is available for instant download via Torbox cache
-- **`process()`** - Processes magnet links and `torbox://` URLs into download requests
-- **`request_permanent()`** - Handles permanent download requests with file selection for multi-file torrents
+- **`process()`** - Reads magnet links, NZB links and `torbox://` URLs. A magnet, in order: the torrent already in the user's account (the plugin's cache, then the account list) gives a direct link once downloaded, else `requireAdd`; a torrent TorBox has cached is added and gives a direct link; otherwise `requireAdd`. Several files and none selected: `needFileSelection`. A direct link is `finalPublic` and not permanent; a `torbox://` link (older virtual medias, `get_progress`) is resolved to one
+- **`request_add()`** / **`get_progress()`** - Adds a magnet or NZB to the account and reports its progress. A torrent already in the account reports its progress instead of being added twice (one that failed is added again)
+- **`request_permanent()`** - Called by the server only when it stores a link that isn't permanent (virtual libraries). A magnet is already permanent and is returned unchanged; NZB links and TorBox API links become `torbox://` links (`unprocessed`: only `process` reads them)
 - **`lookup()`** - Searches Torbox API for torrents by movie/episode metadata (IMDB, TMDB, TVDB IDs)
 
 ### URL Handling
